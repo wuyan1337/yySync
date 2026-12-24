@@ -8,7 +8,12 @@ namespace MusicRpc.Players;
 internal sealed class Tencent : IMusicPlayer
 {
     private const string CurrentSongInfoPattern
+        = "C7 05 ? ? ? ? 0F 00 00 00 A2 ? ? ? ? A3 ? ? ? ? C7 05 ? ? ? ? 0F 00 00 00 A2 ? ? ? ? A3";
+    private const int CurrentSongInfoPointerOffset = 11;
+    private const string LegacySongInfoPattern
         = "A2 ? ? ? ? A3 ? ? ? ? C7 05 ? ? ? ? ? ? ? ? A2 ? ? ? ? A3 ? ? ? ? C7 05 ? ? ? ? ? ? ? ? A2 ? ? ? ? A3";
+    private const int LegacySongInfoPointerOffset = 1;
+    private const int MaxStringLength = 1024 * 1024;
     private const int StdStringSize = 0x18;
     private readonly nint _currentSongInfoAddress;
     private readonly int _pid;
@@ -25,15 +30,20 @@ internal sealed class Tencent : IMusicPlayer
         _process = new ProcessMemory(pid);
         if (Memory.FindPattern(CurrentSongInfoPattern, pid, moduleBaseAddress, out var patternAddress))
         {
-            var songInfoPointer = _process.ReadInt32(patternAddress, 1);
-            _currentSongInfoAddress = songInfoPointer;
+            _currentSongInfoAddress = (nint)_process.ReadUInt32(patternAddress, CurrentSongInfoPointerOffset);
+        }
+        else if (Memory.FindPattern(LegacySongInfoPattern, pid, moduleBaseAddress, out var legacyAddress))
+        {
+            _currentSongInfoAddress = (nint)_process.ReadUInt32(legacyAddress, LegacySongInfoPointerOffset);
         }
         if (_currentSongInfoAddress == 0)
         {
+            _process.Dispose();
             throw new EntryPointNotFoundException(
                 "_currentSongInfoAddress is 0. Pattern might be outdated or process state is invalid.");
         }
     }
+    public void Dispose() => _process.Dispose();
     public bool Validate(int pid)
         => _pid == pid;
     public Task<PlayerInfo?> GetPlayerInfoAsync()
@@ -75,7 +85,7 @@ internal sealed class Tencent : IMusicPlayer
     private string ReadStdString(nint address)
     {
         var strLength = _process.ReadInt32(address, 0x10);
-        if (strLength == 0)
+        if (strLength is <= 0 or > MaxStringLength)
         {
             return string.Empty;
         } 
@@ -86,8 +96,12 @@ internal sealed class Tencent : IMusicPlayer
         }
         else
         {
-            var strAddress = _process.ReadInt32(address);
-            strBuffer = _process.ReadBytes(strAddress, strLength);
+            var strAddress = _process.ReadUInt32(address);
+            if (strAddress == 0)
+            {
+                return string.Empty;
+            }
+            strBuffer = _process.ReadBytes((nint)strAddress, strLength);
         }
         return Encoding.UTF8.GetString(strBuffer);
     }

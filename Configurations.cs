@@ -19,6 +19,7 @@ internal class ConfigData
     public SteamStatusPriority StatusPriority { get; set; } = SteamStatusPriority.Artist;
     public bool EnableCustomPrefix { get; set; }
     public string CustomPrefix { get; set; } = "";
+    public bool UiAnimations { get; set; } = true;
 }
 public enum SteamStatusPriority
 {

@@ -1,71 +1,72 @@
 using System;
-using System.Buffers;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Runtime.InteropServices;
-using MusicRpc.Utils;
+using System.Threading;
 namespace MusicRpc.Win32Api;
 internal static class Memory
 {
     private static readonly Dictionary<(int, nint), (nint pStart, byte[] memory)> ModuleCache = new();
-    private static int _lastProcessId = -1;
-    private static DateTime _lastCleanupTime = DateTime.Now;
+    private static readonly Lock CacheLock = new();
+    private const int MaxCodeSectionBytes = 512 * 1024 * 1024;
     public static bool FindPattern(string pattern, int processId, nint moduleBaseAddress, out nint pointer)
     {
-        if (processId != _lastProcessId)
+        pointer = nint.Zero;
+        (nint pStart, byte[] memoryBlock) cacheEntry;
+        lock (CacheLock)
         {
-            ModuleCache.Clear();
-            _lastProcessId = processId;
-        }
-        var now = DateTime.Now;
-        if ((now - _lastCleanupTime) > PerformanceConfig.ModuleCacheCleanupInterval ||
-            ModuleCache.Count > PerformanceConfig.ModuleCacheMaxSize)
-        {
-            CleanupCache();
-            _lastCleanupTime = now;
-        }
-        if (!ModuleCache.TryGetValue((processId, moduleBaseAddress), out (nint pStart, byte[] memoryBlock) cacheEntry))
-        {
-            using var memory = new ProcessMemory(processId);
-            try
+            if (!ModuleCache.TryGetValue((processId, moduleBaseAddress), out cacheEntry))
             {
-                var ntOffset = memory.ReadInt32(moduleBaseAddress, 0x3C);
-                var ntHeader = moduleBaseAddress + ntOffset;
-                var fileHeader = ntHeader + 4;
-                var optHeader = fileHeader + 20;
-                var sectionSize = memory.ReadInt16(fileHeader, 16);
-                var sections = memory.ReadInt16(ntHeader, 6);
-                var sectionHeader = optHeader + sectionSize;
-                var cursor = sectionHeader;
-                for (var i = 0; i < sections; i++)
-                {
-                    if (memory.ReadInt64(cursor) == 0x747865742E)
-                    {
-                        var pOffset = memory.ReadInt32(cursor, 12);
-                        var pSize = memory.ReadInt32(cursor, 8);
-                        cacheEntry.pStart = moduleBaseAddress + pOffset;
-                        cacheEntry.memoryBlock = memory.ReadBytes(cacheEntry.pStart, pSize);
-                        ModuleCache[(processId, moduleBaseAddress)] = cacheEntry;
-                        break;
-                    }
-                    cursor += 40;
-                }
+                if (!TryReadCodeSection(processId, moduleBaseAddress, out cacheEntry)) return false;
+                ModuleCache[(processId, moduleBaseAddress)] = cacheEntry;
             }
-            catch (Exception)
-            {
-                pointer = nint.Zero;
-                return false;
-            }
-        }
-        if (cacheEntry.memoryBlock is null)
-        {
-            pointer = nint.Zero;
-            return false;
         }
         pointer = FindPattern(pattern, cacheEntry.pStart, cacheEntry.memoryBlock);
         return pointer != nint.Zero;
     }
-    private static nint FindPattern(string pattern, nint pStart, byte[] memoryBlock)
+    public static void ClearModuleCache()
+    {
+        lock (CacheLock)
+        {
+            ModuleCache.Clear();
+        }
+    }
+    private static bool TryReadCodeSection(int processId, nint moduleBaseAddress,
+        out (nint pStart, byte[] memoryBlock) section)
+    {
+        section = default;
+        try
+        {
+            using var memory = new ProcessMemory(processId);
+            var ntOffset = memory.ReadInt32(moduleBaseAddress, 0x3C);
+            var ntHeader = moduleBaseAddress + ntOffset;
+            var fileHeader = ntHeader + 4;
+            var optHeader = fileHeader + 20;
+            var sectionSize = memory.ReadInt16(fileHeader, 16);
+            var sections = memory.ReadInt16(ntHeader, 6);
+            if (sections is <= 0 or > 96) return false;
+            var cursor = optHeader + sectionSize;
+            for (var i = 0; i < sections; i++)
+            {
+                if (memory.ReadInt64(cursor) == 0x747865742E)
+                {
+                    var pOffset = memory.ReadInt32(cursor, 12);
+                    var pSize = memory.ReadInt32(cursor, 8);
+                    if (pSize is <= 0 or > MaxCodeSectionBytes) return false;
+                    var pStart = moduleBaseAddress + pOffset;
+                    if (!memory.TryReadRegion(pStart, pSize, out var block)) return false;
+                    section = (pStart, block);
+                    return true;
+                }
+                cursor += 40;
+            }
+            return false;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+    internal static nint FindPattern(string pattern, nint pStart, byte[] memoryBlock)
     {
         if (string.IsNullOrEmpty(pattern) || pStart == nint.Zero || memoryBlock.Length == 0)
         {
@@ -73,12 +74,12 @@ internal static class Memory
         }
         var patternBytes = ParseSignature(pattern);
         var firstByte = patternBytes[0];
-        var searchRange = memoryBlock.Length - patternBytes.Length;
-        for (var i = 0; i < searchRange; i++)
+        var lastStart = memoryBlock.Length - patternBytes.Length;
+        for (var i = 0; i <= lastStart; i++)
         {
             if (firstByte != 0xFFFF)
             {
-                i = Array.IndexOf(memoryBlock, (byte)firstByte, i);
+                i = Array.IndexOf(memoryBlock, (byte)firstByte, i, lastStart - i + 1);
                 if (i == -1)
                 {
                     break;
@@ -116,20 +117,6 @@ internal static class Memory
         }
         return bytes;
     }
-    private static void CleanupCache()
-    {
-        if (ModuleCache.Count <= PerformanceConfig.ModuleCacheMaxSize / 2)
-            return;
-        var keysToRemove = (int)(ModuleCache.Count * 0.75);
-        var cacheList = new List<(int, nint)>(ModuleCache.Keys);
-        cacheList.Sort((a, b) => a.Item1.CompareTo(b.Item1));
-        for (var i = 0; i < keysToRemove && i < cacheList.Count; i++)
-        {
-            ModuleCache.Remove(cacheList[i]);
-        }
-        Debug.WriteLine(
-            $"[DIAGNOSE] Memory module cache cleanup: removed {keysToRemove} items, {ModuleCache.Count} items remaining");
-    }
 }
 internal sealed partial class ProcessMemory(nint process) : IDisposable
 {
@@ -151,20 +138,46 @@ internal sealed partial class ProcessMemory(nint process) : IDisposable
         }
         _disposed = true;
     }
+    public bool TryRead(IntPtr address, Span<byte> destination)
+    {
+        if (process == IntPtr.Zero || destination.IsEmpty) return false;
+        return ReadProcessMemory(process, address, ref MemoryMarshal.GetReference(destination), destination.Length,
+                   out var bytesRead) && bytesRead == destination.Length;
+    }
     public byte[] ReadBytes(IntPtr offset, int length)
     {
-        var buffer = ArrayPool<byte>.Shared.Rent(length);
-        try
+        if (length <= 0) return [];
+        var result = new byte[length];
+        if (!TryRead(offset, result))
         {
-            ReadProcessMemory(process, offset, buffer, length, IntPtr.Zero);
-            var result = new byte[length];
-            Array.Copy(buffer, 0, result, 0, length);
-            return result;
+            Array.Clear(result);
         }
-        finally
+        return result;
+    }
+    public bool TryReadRegion(IntPtr address, int length, out byte[] data)
+    {
+        const int chunkSize = 1 << 20;
+        const int pageSize = 4096;
+        data = new byte[length];
+        var readAnything = false;
+        for (var offset = 0; offset < length; offset += chunkSize)
         {
-            ArrayPool<byte>.Shared.Return(buffer);
+            var size = Math.Min(chunkSize, length - offset);
+            if (TryRead(address + offset, data.AsSpan(offset, size)))
+            {
+                readAnything = true;
+                continue;
+            }
+            for (var page = 0; page < size; page += pageSize)
+            {
+                var pageLength = Math.Min(pageSize, size - page);
+                if (TryRead(address + offset + page, data.AsSpan(offset + page, pageLength)))
+                {
+                    readAnything = true;
+                }
+            }
         }
+        return readAnything;
     }
     public float ReadFloat(IntPtr address, int offset = 0)
         => BitConverter.ToSingle(ReadBytes(IntPtr.Add(address, offset), 4), 0);
@@ -185,9 +198,9 @@ internal sealed partial class ProcessMemory(nint process) : IDisposable
     private static partial bool ReadProcessMemory(
         IntPtr hProcess,
         IntPtr lpBaseAddress,
-        [Out] byte[] lpBuffer,
-        int nSize,
-        IntPtr lpNumberOfBytesRead);
+        ref byte lpBuffer,
+        nint nSize,
+        out nint lpNumberOfBytesRead);
     [LibraryImport("kernel32.dll", SetLastError = true)]
     private static partial IntPtr OpenProcess(
         int dwDesiredAccess,

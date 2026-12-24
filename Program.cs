@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
+using MusicRpc.Ui;
 using MusicRpc.Utils;
 namespace MusicRpc;
 internal static class Program
@@ -19,63 +20,33 @@ internal static class Program
     private static void Main()
     {
         MemoryProfiler.LogMemorySnapshot("程序启动前");
+        Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
         using var mutex = new Mutex(true, "yySyncMutex", out var isNewInstance);
         if (!isNewInstance)
         {
-            MessageBox.Show("yySync is already running.", "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            MessageBox.Show("yySync 已在运行，见右下角托盘。", "yySync", MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
             return;
         }
+        Application.ThreadException += (_, e) =>
+            Logger.Event($"界面出错：{e.Exception.GetType().Name}: {e.Exception.Message}");
+        AppDomain.CurrentDomain.UnhandledException += (_, e) =>
+            Logger.Event($"程序出错：{e.ExceptionObject}");
+        Logger.Event($"yySync {Application.ProductVersion} 启动");
         Win32Api.AutoStart.MigrateLegacyRegistration();
         using var cts = new CancellationTokenSource();
         var token = cts.Token;
-        _sessionManager = new SteamSessionManager();
-        _sessionManager.Start();
-        var config = Configurations.Instance;
-        var loggedIn = false;
-        if (config.Settings.EnableSteamSync)
-        {
-            if (!string.IsNullOrEmpty(config.Settings.SteamUsername) &&
-                !string.IsNullOrEmpty(config.Settings.SteamRefreshToken))
-            {
-                try
-                {
-                    var loginTask = _sessionManager.LoginWithTokenAsync(
-                        config.Settings.SteamUsername,
-                        config.Settings.SteamRefreshToken);
-                    loginTask.Wait(15000);
-                    loggedIn = loginTask.IsCompletedSuccessfully && loginTask.Result;
-                }
-                catch (Exception ex)
-                {
-                    Debug.WriteLine($"[Program] Token 登录异常: {ex.Message}");
-                }
-                if (loggedIn)
-                    Debug.WriteLine("[Program] Token 自动登录成功");
-                else
-                    Debug.WriteLine("[Program] Token 登录失败，弹出登录窗口");
-            }
-            if (!loggedIn)
-            {
-                using var loginForm = new SteamLoginForm(_sessionManager);
-                loginForm.ShowDialog();
-                loggedIn = loginForm.LoginSucceeded;
-            }
-            if (loggedIn)
-            {
-                Debug.WriteLine("[Program] Steam 登录成功，开始同步音乐状态");
-            }
-            else
-            {
-                MessageBox.Show(
-                    "未登录 Steam，音乐状态将不会同步到好友列表。\n\n" +
-                    "你可以在设置中重新登录。",
-                    "提示", MessageBoxButtons.OK, MessageBoxIcon.Information);
-            }
-        }
-        _steamManager = new SteamStatusManager(_sessionManager);
+        var session = new SteamSessionManager();
+        _sessionManager = session;
+        _steamManager = new SteamStatusManager(session);
         _rpcManager = new RpcManager(_steamManager);
+        _mainForm = new MainForm(Configurations.Instance.Settings);
+        _ = _mainForm.Handle;
+        TrayIcon = CreateTrayIcon();
+        TrayIcon.Visible = true;
+        session.Start();
         Task.Run(_rpcManager.Start, token);
         Task.Run(() => GlobalMemoryMonitor(token), token);
         Task.Run(async () =>
@@ -87,41 +58,39 @@ internal static class Program
             }
             catch (OperationCanceledException) { }
         }, token);
-        _mainForm = new MainForm();
-        TrayIcon = CreateTrayIcon();
-        TrayIcon.Visible = true;
+        using var loginPromptTimer = new System.Windows.Forms.Timer { Interval = 500 };
+        loginPromptTimer.Tick += (_, _) =>
+        {
+            if (session.ConsumeLoginPrompt()) ShowLoginForm();
+        };
+        loginPromptTimer.Start();
         MemoryProfiler.ForceGcAndLog();
         if (!Configurations.Instance.Settings.StartInTray)
-            _mainForm.Show();
+            _mainForm.ShowPage();
         else
             ShowMinimizeToTrayNotification();
         Application.Run();
+        loginPromptTimer.Stop();
         cts.Cancel();
+        TrayIcon.Visible = false;
+        TrayIcon.Dispose();
         _steamManager.ClearStatus();
-        _sessionManager.Dispose();
+        session.Dispose();
+        Logger.Event("yySync 退出");
     }
+    public static void ShowLoginForm() => _mainForm?.ShowPage(MainForm.PageId.Account);
     private static NotifyIcon CreateTrayIcon()
     {
-        var showSettingsItem = new ToolStripMenuItem("显示设置");
+        var showSettingsItem = new ToolStripMenuItem("设置");
         var showMainWindowItem = new ToolStripMenuItem("显示主窗口");
         var exitMenuItem = new ToolStripMenuItem("退出");
         var contextMenu = new ContextMenuStrip();
         contextMenu.Items.AddRange(
             showMainWindowItem, showSettingsItem, new ToolStripSeparator(),
             exitMenuItem);
-        showSettingsItem.Click += (_, _) =>
-        {
-            using var settingsForm = new SettingsForm();
-            settingsForm.StartPosition = FormStartPosition.CenterScreen;
-            settingsForm.ShowDialog();
-        };
-        showMainWindowItem.Click += (_, _) =>
-        {
-            if (_mainForm == null) return;
-            _mainForm.Show();
-            _mainForm.WindowState = FormWindowState.Normal;
-            _mainForm.Activate();
-        };
+        DarkMenuRenderer.Apply(contextMenu);
+        showSettingsItem.Click += (_, _) => _mainForm?.ShowPage(MainForm.PageId.Settings);
+        showMainWindowItem.Click += (_, _) => _mainForm?.ShowPage();
         exitMenuItem.Click += (_, _) => Application.Exit();
         var notifyIcon = new NotifyIcon
         {
@@ -129,13 +98,7 @@ internal static class Program
             Text = "yySync",
             ContextMenuStrip = contextMenu
         };
-        notifyIcon.DoubleClick += (_, _) =>
-        {
-            if (_mainForm == null) return;
-            _mainForm.Show();
-            _mainForm.WindowState = FormWindowState.Normal;
-            _mainForm.Activate();
-        };
+        notifyIcon.DoubleClick += (_, _) => _mainForm?.ShowPage();
         return notifyIcon;
     }
     private static async Task GlobalMemoryMonitor(CancellationToken token)
@@ -187,6 +150,6 @@ internal static class Program
     }
     public static void ShowMinimizeToTrayNotification()
     {
-        TrayIcon?.ShowBalloonTip(1000, "应用仍在运行", "yySync 已最小化到托盘区域。", ToolTipIcon.Info);
+        TrayIcon?.ShowBalloonTip(1000, "yySync", "已隐藏到托盘", ToolTipIcon.Info);
     }
 }

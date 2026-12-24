@@ -17,8 +17,8 @@ namespace MusicRpc.Players;
 internal sealed class NetEase : IMusicPlayer
 {
     private readonly ProcessMemory _process;
-    private readonly nint _audioPlayerPointer;
-    private readonly nint _schedulePointer;
+    private nint _audioPlayerPointer;
+    private nint _schedulePointer;
     private readonly string _playlistPath; 
     private readonly string _fmPlayPath; 
     private NetEasePlaylist? _cachedPlaylist; 
@@ -37,7 +37,11 @@ internal sealed class NetEase : IMusicPlayer
     private const string AudioSchedulePattern = "66 0F 2E 0D ? ? ? ? 7A ? 75 ? 66 0F 2E 15";
     private readonly nint _cloudMusicDllBase;
     private readonly string _clientVersion;
-    private readonly bool _isLegacyMemoryMode;
+    private bool _isLegacyMemoryMode;
+    private static readonly int[] RescanDelaysSeconds = [5, 10, 15, 30];
+    private readonly int _pid;
+    private int _rescanAttempts;
+    private DateTime _nextRescan;
 
     public NetEase(int pid)
     {
@@ -53,26 +57,54 @@ internal sealed class NetEase : IMusicPlayer
             throw new DllNotFoundException("Could not find cloudmusic.dll in the target process.");
         }
         _cloudMusicDllBase = moduleBaseAddress;
+        _pid = pid;
         _process = new ProcessMemory(pid);
         _clientVersion = GetClientVersion(pid);
-        if (Memory.FindPattern(AudioPlayerPattern, pid, moduleBaseAddress, out var app))
+        if (!TryResolvePointers())
+        {
+            _isLegacyMemoryMode = true;
+            _nextRescan = DateTime.UtcNow.AddSeconds(RescanDelaysSeconds[0]);
+            Logger.Event($"网易云音乐 {_clientVersion}：版本暂不支持，只显示歌名");
+        }
+    }
+    private bool TryResolvePointers()
+    {
+        if (Memory.FindPattern(AudioPlayerPattern, _pid, _cloudMusicDllBase, out var app))
         {
             var textAddress = nint.Add(app, 3);
             var displacement = _process.ReadInt32(textAddress);
             _audioPlayerPointer = textAddress + displacement + sizeof(int);
         }
-        if (Memory.FindPattern(AudioSchedulePattern, pid, moduleBaseAddress, out var asp))
+        if (Memory.FindPattern(AudioSchedulePattern, _pid, _cloudMusicDllBase, out var asp))
         {
             var textAddress = nint.Add(asp, 4);
             var displacement = _process.ReadInt32(textAddress);
             _schedulePointer = textAddress + displacement + sizeof(int);
         }
-        if (_audioPlayerPointer == nint.Zero || _schedulePointer == nint.Zero)
+        return _audioPlayerPointer != nint.Zero && _schedulePointer != nint.Zero;
+    }
+    private void RescanIfDue()
+    {
+        if (_rescanAttempts >= RescanDelaysSeconds.Length || DateTime.UtcNow < _nextRescan) return;
+        _rescanAttempts++;
+        if (_rescanAttempts < RescanDelaysSeconds.Length)
         {
-            _isLegacyMemoryMode = true;
-            Debug.WriteLine($"[NetEase] Memory pattern mismatch for version {_clientVersion}. Using Target Version Memory Mode.");
+            _nextRescan = DateTime.UtcNow.AddSeconds(RescanDelaysSeconds[_rescanAttempts]);
+        }
+        try
+        {
+            if (TryResolvePointers())
+            {
+                _isLegacyMemoryMode = false;
+                Logger.Event($"网易云音乐 {_clientVersion}：已恢复进度读取");
+            }
+        }
+        finally
+        {
+            Memory.ClearModuleCache();
         }
     }
+    public void Dispose() => _process.Dispose();
     private string GetClientVersion(int pid)
     {
         try
@@ -89,6 +121,10 @@ internal sealed class NetEase : IMusicPlayer
     public Task<PlayerInfo?> GetPlayerInfoAsync()
     {
         PlayerInfo? info;
+        if (_isLegacyMemoryMode)
+        {
+            RescanIfDue();
+        }
         if (_isLegacyMemoryMode)
         {
             info = GetLegacyWindowPlayerInfo();
@@ -384,6 +420,7 @@ internal sealed class NetEase : IMusicPlayer
         }
         var strPtr = audioPlayInfo + 0x10;
         var strLength = _process.ReadInt64((nint)strPtr, 0x10);
+        if (strLength is <= 0 or > 256) return string.Empty;
         byte[] strBuffer;
         if (strLength <= 15)
         {

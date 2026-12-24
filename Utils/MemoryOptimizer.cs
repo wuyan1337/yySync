@@ -60,10 +60,10 @@ internal static partial class MemoryOptimizer
             {
                 return true;
             }
-            var mainForm = openForms.OfType<MainForm>().FirstOrDefault();
+            var mainForm = openForms.OfType<Ui.MainForm>().FirstOrDefault();
             if (mainForm != null && (mainForm.WindowState == FormWindowState.Minimized || !mainForm.Visible))
             {
-                return !openForms.Any(f => f is SettingsForm || f.Modal);
+                return !openForms.Any(f => f.Modal);
             }
             return false;
         }
