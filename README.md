@@ -1,4 +1,4 @@
-# Music Steam RPC
+# yySync
 
 ### ✨ 主要功能
 
