@@ -84,15 +84,22 @@ internal class SteamStatusManager
         {
             artistPart = $" - {playerInfo.Artists}";
         }
-        if (config.ShowProgressBar && !playerInfo.Pause && playerInfo.Duration > 0)
+        if ((config.ShowProgressBar || config.ShowPlayTime) && !playerInfo.Pause && playerInfo.Duration > 0)
         {
             var sbStats = new System.Text.StringBuilder();
-            sbStats.Append(" [");
-            var progress = Math.Clamp(playerInfo.Schedule / playerInfo.Duration, 0, 1);
-            var filledCount = (int)(progress * ProgressBarLength);
-            sbStats.Append(new string('#', filledCount));
-            sbStats.Append(new string('-', ProgressBarLength - filledCount));
-            sbStats.Append($"] {FormatTime(playerInfo.Schedule)}/{FormatTime(playerInfo.Duration)}");
+            if (config.ShowProgressBar)
+            {
+                sbStats.Append(" [");
+                var progress = Math.Clamp(playerInfo.Schedule / playerInfo.Duration, 0, 1);
+                var filledCount = (int)(progress * ProgressBarLength);
+                sbStats.Append(new string('#', filledCount));
+                sbStats.Append(new string('-', ProgressBarLength - filledCount));
+                sbStats.Append(']');
+            }
+            if (config.ShowPlayTime)
+            {
+                sbStats.Append($" {FormatTime(playerInfo.Schedule)}/{FormatTime(playerInfo.Duration)}");
+            }
             progressPart = sbStats.ToString();
         }
         else if (playerInfo.Pause)

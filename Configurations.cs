@@ -12,6 +12,7 @@ internal class ConfigData
     public bool StartInTray { get; set; }
     public bool ShowArtistName { get; set; } = true;
     public bool ShowProgressBar { get; set; } = true;
+    public bool ShowPlayTime { get; set; } = true;
     public bool EnableSteamSync { get; set; } = true;
     public string SteamUsername { get; set; } = "";
     public string SteamRefreshToken { get; set; } = "";
@@ -70,6 +71,7 @@ internal class Configurations
             var jsonString = File.ReadAllText(_path, Encoding.UTF8);
             var loadedConfig = JsonSerializer.Deserialize<ConfigData>(jsonString);
             if (loadedConfig == null) return;
+            if (!jsonString.Contains("\"ShowPlayTime\"")) loadedConfig.ShowPlayTime = loadedConfig.ShowProgressBar;
             Settings = loadedConfig;
         }
         catch (Exception e)

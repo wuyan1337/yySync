@@ -59,9 +59,9 @@ internal sealed partial class MainForm : Form
     private static RectangleF SteamCard => new(Content.X, PlayingCard.Bottom + 12, Content.Width, 72);
     private static RectangleF PlayersCard => new(Content.X, SteamCard.Bottom + 12, Content.Width, 68);
     private static RectangleF PreviewCard => new(Content.X, Content.Y, Content.Width, 66);
-    private static RectangleF StyleCard => new(Content.X, PreviewCard.Bottom + 12, Content.Width, RowH * 4 + 12);
+    private static RectangleF StyleCard => new(Content.X, PreviewCard.Bottom + 12, Content.Width, RowH * 5 + 12);
     private static RectangleF PrefixFrame =>
-        new(StyleCard.Right - 14 - 36 - 12 - 176, StyleCard.Y + 6 + RowH * 3 + (RowH - 30) / 2, 176, 30);
+        new(StyleCard.Right - 14 - 36 - 12 - 176, StyleCard.Y + 6 + RowH * 4 + (RowH - 30) / 2, 176, 30);
     private static RectangleF SyncCard => new(Content.X, Content.Y, Content.Width, 54);
     private static RectangleF AccountCard => new(Content.X, SyncCard.Bottom + 12, Content.Width, 130);
     private static RectangleF UserFrame => new(AccountCard.X + 14, AccountCard.Y + 14, 212, 32);

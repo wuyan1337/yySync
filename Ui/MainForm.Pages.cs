@@ -7,7 +7,7 @@ namespace MusicRpc.Ui;
 internal sealed partial class MainForm
 {
     private static readonly string[] PlayerIds = ["player0", "player1", "player2"];
-    private static readonly string[] PriorityOptions = ["歌手名", "进度条"];
+    private static readonly string[] PriorityOptions = ["歌手名", "进度"];
     private void DrawHome(Graphics g)
     {
         if (Shows(PlayingCard)) Staggered(g, 0, DrawNowPlaying);
@@ -224,6 +224,11 @@ internal sealed partial class MainForm
         Row(g, x, y, "显示进度条");
         Toggle(g, "progress", SwitchAt(right, y), _settings.ShowProgressBar,
             () => Change(() => _settings.ShowProgressBar = !_settings.ShowProgressBar));
+        y += RowH;
+        Divider(g, x, right, y);
+        Row(g, x, y, "显示播放时间");
+        Toggle(g, "time", SwitchAt(right, y), _settings.ShowPlayTime,
+            () => Change(() => _settings.ShowPlayTime = !_settings.ShowPlayTime));
         y += RowH;
         Divider(g, x, right, y);
         Row(g, x, y, "太长时优先保留");
