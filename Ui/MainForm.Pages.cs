@@ -8,6 +8,7 @@ internal sealed partial class MainForm
 {
     private static readonly string[] PlayerIds = ["player0", "player1", "player2"];
     private static readonly string[] PriorityOptions = ["歌手名", "进度"];
+    private const float QrTile = 144;
     private void DrawHome(Graphics g)
     {
         if (Shows(PlayingCard)) Staggered(g, 0, DrawNowPlaying);
@@ -141,7 +142,8 @@ internal sealed partial class MainForm
             Pill(g, "steam-action", button, action, run);
             right = button.X - 12;
         }
-        Theme.Label(g, "Steam 状态", Theme.Tiny, Theme.Dim, new RectangleF(x, card.Y + 13, right - x, 16));
+        var title = _snap.Accounts.Length > 1 ? $"Steam 状态 · {_snap.Online}/{_snap.Active} 在线" : "Steam 状态";
+        Theme.Label(g, title, Theme.Tiny, Theme.Dim, new RectangleF(x, card.Y + 13, right - x, 16));
         Theme.Label(g, text, Theme.Body, color, new RectangleF(x, card.Y + 34, right - x, 22));
     }
     private void DrawPlayers(Graphics g)
@@ -260,20 +262,18 @@ internal sealed partial class MainForm
     {
         color = _login.MessageIsError ? Theme.RedText : Theme.Nav;
         if (_login.Message.Length > 0) return _login.Message;
-        if (_snap.Steam != SteamSessionState.NotLoggedIn || _snap.SteamText.Length == 0 ||
-            _snap.SteamText == SteamSessionManager.NotLoggedInText)
-        {
-            return "";
-        }
+        if (_loginTarget is not { State: SteamSessionState.NotLoggedIn, LastError: { } error }) return "";
         color = Theme.AmberText;
-        return _snap.SteamText;
+        return error;
     }
     private float AccountHeight(AccountView view) => view switch
     {
         AccountView.Disabled => 0,
+        AccountView.List => ListHead + Math.Min(_snap.Accounts.Length, ListRows) * ListRowH + 6,
         AccountView.Login => LoginMessage(out _).Length > 0 ? 130 : 104,
         AccountView.Code => 116,
         AccountView.DeviceChoice => 94,
+        AccountView.Qr => QrTile + 28,
         _ => 72
     };
     private void DrawAccountCard(Graphics g)
@@ -284,7 +284,7 @@ internal sealed partial class MainForm
         if (there <= 0.01f || height < 6) return;
         var card = AccountCard with { Height = height };
         Theme.Panel(g, card, Theme.Fade(Theme.CardFill, there), Theme.Fade(Theme.CardBorder, there), 8);
-        Reveal(g, RectangleF.Inflate(card, -1.5f, -1.5f), 6.5f, _motion.Progress(_viewAt, 0.28f), 8, true,
+        Reveal(g, RectangleF.Inflate(card, -1.5f, -1.5f), 6.5f, _motion.Progress(_viewAt, ViewSeconds), 8, true,
             DrawAccountBody);
     }
     private void DrawAccountBody(Graphics g)
@@ -295,8 +295,8 @@ internal sealed partial class MainForm
         var width = right - x;
         switch (CurrentAccountView())
         {
-            case AccountView.LoggedIn:
-                DrawLoggedIn(g, card);
+            case AccountView.List:
+                DrawAccountList(g, card);
                 break;
             case AccountView.Login:
                 DrawLoginForm(g, card);
@@ -306,6 +306,9 @@ internal sealed partial class MainForm
                 break;
             case AccountView.WaitingPhone:
                 DrawWaiting(g, card, "等待手机确认");
+                break;
+            case AccountView.Qr:
+                DrawQr(g, card);
                 break;
             case AccountView.Code:
                 var hint = !_login.CodeIsEmail ? "见手机 Steam 令牌"
@@ -340,33 +343,142 @@ internal sealed partial class MainForm
         Pill(g, "cancel", new RectangleF(card.Right - 14 - 64, card.Y + (height - 30) / 2, 64, 30), "取消",
             _login.Cancel);
     }
-    private void DrawLoggedIn(Graphics g, RectangleF card)
+    private void DrawQr(Graphics g, RectangleF card)
     {
-        const float height = 72;
+        var tile = new RectangleF(card.X + 14, card.Y + 14, QrTile, QrTile);
+        Theme.FillRound(g, Color.White, tile, 6);
+        if (_qrUrl != _login.QrUrl)
+        {
+            _qrUrl = _login.QrUrl;
+            _qrCells = QrCells.Build(_qrUrl);
+        }
+        var cells = _qrCells;
+        if (cells.Length > 0)
+        {
+            var cell = (float)Math.Floor((tile.Width - 16) * _scale / cells.Length);
+            var left = (float)Math.Round(tile.X * _scale + (tile.Width * _scale - cell * cells.Length) / 2);
+            var top = (float)Math.Round(tile.Y * _scale + (tile.Height * _scale - cell * cells.Length) / 2);
+            var smoothing = g.SmoothingMode;
+            if (_shift == 0) g.SmoothingMode = SmoothingMode.None;
+            for (var row = 0; row < cells.Length; row++)
+            {
+                var line = cells[row];
+                for (var start = 0; start < line.Length; start++)
+                {
+                    if (!line[start]) continue;
+                    var end = start;
+                    while (end + 1 < line.Length && line[end + 1]) end++;
+                    g.FillRectangle(Brushes.Black, (left + start * cell) / _scale, (top + row * cell) / _scale,
+                        (end - start + 1) * cell / _scale, cell / _scale);
+                    start = end;
+                }
+            }
+            g.SmoothingMode = smoothing;
+        }
+        var x = tile.Right + 18;
+        Theme.Label(g, "用 Steam 手机 App 扫码", Theme.Big, Theme.White,
+            new RectangleF(x, card.Y + 13, card.Right - 14 - x, 24));
+        Theme.Label(g, "手机上若询问，选 Steam 客户端 (Steam Client)", Theme.Small, Theme.Dim,
+            new RectangleF(x, card.Y + 39, card.Right - 14 - x, 18));
+        Pill(g, "cancel", new RectangleF(x, card.Y + 68, 64, 30), "取消", _login.Cancel);
+    }
+    private void DrawAccountList(Graphics g, RectangleF card)
+    {
         var x = card.X + 14;
         var right = card.Right - 14;
-        var y = card.Y + (height - 30) / 2;
-        var armed = _motion.Now <= _logoutArmedUntil;
-        var text = armed ? "再点一次确认" : "退出登录";
-        var logout = PillWidth(g, text);
-        Pill(g, "logout", new RectangleF(right - logout, y, logout, 30), text, Logout, true);
-        right -= logout + 8;
-        if (_snap.Steam is SteamSessionState.Reconnecting or SteamSessionState.Replaced)
+        var rows = _snap.Accounts;
+        Theme.Label(g, $"{rows.Length} 个账号 · {_snap.Online} 在线", Theme.Small, Theme.Dim,
+            new RectangleF(x, card.Y, 240, ListHead));
+        var add = PillWidth(g, "添加账号");
+        Pill(g, "account-add", new RectangleF(right - add, card.Y + (ListHead - 28) / 2, add, 28), "添加账号",
+            () => BeginLogin(null));
+        var shown = Math.Min(rows.Length, ListRows);
+        var most = rows.Length - shown;
+        var area = new RectangleF(card.X + 2, card.Y + ListHead, card.Width - 4, shown * ListRowH);
+        _accountScroll = Math.Clamp(_accountScroll, 0, most);
+        var scroll = _motion.To("account-scroll", _accountScroll, 0.24f, Ease.OutQuint);
+        if (most > 0) right -= 8;
+        var state = g.Save();
+        g.SetClip(area, CombineMode.Intersect);
+        var collect = _collect;
+        for (var i = 0; i < rows.Length; i++)
         {
-            var reconnect = PillWidth(g, "立即重连");
-            Pill(g, "reconnect", new RectangleF(right - reconnect, y, reconnect, 30), "立即重连", Reconnect);
-            right -= reconnect + 8;
+            var y = area.Y + (i - scroll) * ListRowH;
+            if (y + ListRowH <= area.Y || y >= area.Bottom) continue;
+            _collect = collect && y > area.Y - 1 && y + ListRowH < area.Bottom + 1;
+            DrawAccountRow(g, rows[i], x, right, y);
         }
-        var color = _snap.Steam switch
+        _collect = collect;
+        g.Restore(state);
+        if (most <= 0) return;
+        var handle = Math.Max(20, area.Height * shown / rows.Length);
+        Theme.FillRound(g, Theme.ScrollHandle,
+            new RectangleF(card.Right - 9, area.Y + (area.Height - handle) * scroll / most, 4, handle), 2);
+    }
+    private void DrawAccountRow(Graphics g, AccountRow row, float x, float right, float y)
+    {
+        Divider(g, x, right, y);
+        var session = row.Session;
+        var edge = right;
+        var removeId = K("account-remove:", row.Key);
+        if (_removeArmed == row.Key && _motion.Now <= _removeArmedUntil)
         {
-            SteamSessionState.LoggedOn => Theme.Green,
+            var width = PillWidth(g, "确认移除");
+            Pill(g, removeId, new RectangleF(edge - width, y + (ListRowH - 28) / 2, width, 28), "确认移除",
+                () => RemoveAccount(row), true);
+            edge -= width + 10;
+        }
+        else
+        {
+            Cross(g, removeId, new RectangleF(edge - 22, y + (ListRowH - 22) / 2, 22, 22), () => RemoveAccount(row));
+            edge -= 22 + 8;
+        }
+        Toggle(g, K("account-on:", row.Key), new PointF(edge - 36, y + (ListRowH - 20) / 2), row.Enabled,
+            () => ToggleAccount(session));
+        edge -= 36 + 12;
+        var action = row.State switch
+        {
+            SteamSessionState.NotLoggedIn => "登录",
+            SteamSessionState.Reconnecting or SteamSessionState.Replaced => "立即重连",
+            _ => null
+        };
+        if (action is not null)
+        {
+            var width = PillWidth(g, action);
+            Pill(g, K("account-act:", row.Key), new RectangleF(edge - width, y + (ListRowH - 28) / 2, width, 28),
+                action, () =>
+                {
+                    if (row.State == SteamSessionState.NotLoggedIn)
+                    {
+                        BeginLogin(session);
+                        return;
+                    }
+                    session.Reconnect();
+                    RefreshState();
+                });
+            edge -= width + 12;
+        }
+        var dot = row.State switch
+        {
+            SteamSessionState.LoggedOn => row.Blocked ? Theme.Amber : Theme.Green,
+            SteamSessionState.Connecting or SteamSessionState.Reconnecting => Theme.Amber,
+            SteamSessionState.Disabled => Theme.Gray,
+            _ => Theme.Red
+        };
+        var color = row.State switch
+        {
+            SteamSessionState.LoggedOn => row.Blocked ? Theme.AmberText : Theme.Dim,
             SteamSessionState.Connecting or SteamSessionState.Reconnecting => Theme.AmberText,
+            SteamSessionState.Disabled => Theme.Gray,
             _ => Theme.RedText
         };
-        Theme.Label(g, _snap.Account.Length > 0 ? _snap.Account : "已登录", Theme.Big, Theme.White,
-            new RectangleF(x, card.Y + 13, right - x, 24));
-        Theme.Label(g, _snap.SteamText, Theme.Small, _motion.To("account-state", color),
-            new RectangleF(x, card.Y + 41, right - x, 18));
+        Theme.Dot(g, dot, new PointF(x + 4, y + ListRowH / 2), 3.5f);
+        var left = x + 16;
+        var name = Math.Min(Theme.Measure(g, row.Name, Theme.Body), Math.Min(150, edge - left));
+        Theme.Label(g, row.Name, Theme.Body, row.Enabled ? Theme.White : Theme.Dim,
+            new RectangleF(left, y, name, ListRowH));
+        left += name + 10;
+        Theme.Label(g, row.Text, Theme.Small, color, new RectangleF(left, y, edge - left, ListRowH));
     }
     private void DrawLoginForm(Graphics g, RectangleF card)
     {
@@ -376,7 +488,15 @@ internal sealed partial class MainForm
         var y = UserFrame.Bottom + 14;
         Toggle(g, "remember", new PointF(x, y + 5), _remember, () => _remember = !_remember);
         Theme.Label(g, "记住登录", Theme.Body, Theme.Soft, new RectangleF(x + 46, y, 120, 30));
-        Pill(g, "login", new RectangleF(card.Right - 14 - 84, y, 84, 30), "登录", StartLogin);
+        var left = card.Right - 14 - 84;
+        Pill(g, "login", new RectangleF(left, y, 84, 30), "登录", StartLogin);
+        if (_snap.Accounts.Length > 0)
+        {
+            left -= 8 + 64;
+            Pill(g, "login-back", new RectangleF(left, y, 64, 30), "返回", EndLogin);
+        }
+        var scan = PillWidth(g, "扫码登录");
+        Pill(g, "login-qr", new RectangleF(left - 8 - scan, y, scan, 30), "扫码登录", StartQrLogin);
         var message = LoginMessage(out var color);
         Theme.Label(g, message, Theme.Small, color, new RectangleF(x, y + 38, card.Width - 28, 18));
     }

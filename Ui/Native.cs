@@ -23,7 +23,12 @@ internal static partial class Native
     [LibraryImport("dwmapi.dll")]
     public static partial int DwmFlush();
     private const int EmSetMargins = 0xD3;
+    private const int EmSetCueBanner = 0x1501;
+    public const int EmShowBalloonTip = 0x1503;
+    [LibraryImport("user32.dll", EntryPoint = "SendMessageW", StringMarshalling = StringMarshalling.Utf16)]
+    private static partial IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, string lParam);
     public static void ZeroMargins(IntPtr edit) => SendMessage(edit, EmSetMargins, 3, 0);
+    public static void SetCue(IntPtr edit, string text) => SendMessage(edit, EmSetCueBanner, 1, text);
     public static bool RoundCorners(IntPtr hwnd, System.Drawing.Color border)
     {
         try

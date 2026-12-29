@@ -1,10 +1,20 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Threading;
 namespace MusicRpc;
+internal class SteamAccount
+{
+    public string Username { get; set; } = "";
+    public string Nickname { get; set; } = "";
+    public string RefreshToken { get; set; } = "";
+    public string GuardData { get; set; } = "";
+    public bool Enabled { get; set; } = true;
+}
 internal class ConfigData
 {
     public bool AutoStart { get; set; }
@@ -14,9 +24,13 @@ internal class ConfigData
     public bool ShowProgressBar { get; set; } = true;
     public bool ShowPlayTime { get; set; } = true;
     public bool EnableSteamSync { get; set; } = true;
-    public string SteamUsername { get; set; } = "";
-    public string SteamRefreshToken { get; set; } = "";
-    public string SteamGuardData { get; set; } = "";
+    public List<SteamAccount> Accounts { get; set; } = [];
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? SteamUsername { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? SteamRefreshToken { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? SteamGuardData { get; set; }
     public SteamStatusPriority StatusPriority { get; set; } = SteamStatusPriority.Artist;
     public bool EnableCustomPrefix { get; set; }
     public string CustomPrefix { get; set; } = "";
@@ -31,6 +45,7 @@ internal class Configurations
 {
     public static readonly Configurations Instance = new();
     private static readonly JsonSerializerOptions SJsonOptions = new() { WriteIndented = true };
+    private readonly Lock _saveLock = new();
     public ConfigData Settings { get; private set; }
     [JsonIgnore] public bool IsFirstLoad { get; }
     [JsonIgnore] private readonly string _path;
@@ -56,8 +71,11 @@ internal class Configurations
     {
         try
         {
-            var jsonString = JsonSerializer.Serialize(Settings, SJsonOptions);
-            File.WriteAllText(_path, jsonString, Encoding.UTF8);
+            lock (_saveLock)
+            {
+                var jsonString = JsonSerializer.Serialize(Settings, SJsonOptions);
+                File.WriteAllText(_path, jsonString, Encoding.UTF8);
+            }
         }
         catch (Exception e)
         {
@@ -72,6 +90,22 @@ internal class Configurations
             var loadedConfig = JsonSerializer.Deserialize<ConfigData>(jsonString);
             if (loadedConfig == null) return;
             if (!jsonString.Contains("\"ShowPlayTime\"")) loadedConfig.ShowPlayTime = loadedConfig.ShowProgressBar;
+            loadedConfig.Accounts ??= [];
+            if (loadedConfig.Accounts.Count == 0 && !string.IsNullOrEmpty(loadedConfig.SteamUsername))
+            {
+                loadedConfig.Accounts =
+                [
+                    new SteamAccount
+                    {
+                        Username = loadedConfig.SteamUsername,
+                        RefreshToken = loadedConfig.SteamRefreshToken ?? "",
+                        GuardData = loadedConfig.SteamGuardData ?? ""
+                    }
+                ];
+            }
+            loadedConfig.SteamUsername = null;
+            loadedConfig.SteamRefreshToken = null;
+            loadedConfig.SteamGuardData = null;
             Settings = loadedConfig;
         }
         catch (Exception e)

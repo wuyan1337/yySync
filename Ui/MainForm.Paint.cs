@@ -230,6 +230,19 @@ internal sealed partial class MainForm
             case SteamSessionState.Reconnecting:
                 return (Theme.Amber, "重连中", PageId.Account);
         }
+        var down = 0;
+        var retrying = false;
+        var connecting = false;
+        foreach (var row in _snap.Accounts)
+        {
+            if (!row.Enabled) continue;
+            if (row.State is SteamSessionState.NotLoggedIn or SteamSessionState.Replaced) down++;
+            else if (row.State == SteamSessionState.Reconnecting) retrying = true;
+            else if (row.State == SteamSessionState.Connecting) connecting = true;
+        }
+        if (down > 0) return (Theme.Red, $"{down} 个账号掉线", PageId.Account);
+        if (retrying) return (Theme.Amber, "重连中", PageId.Account);
+        if (connecting) return (Theme.Amber, "连接中", PageId.Account);
         foreach (var player in _snap.Players)
         {
             if (player.Error != RpcManager.ErrorCode.None) return (Theme.Amber, "播放器异常", PageId.Home);
@@ -287,6 +300,19 @@ internal sealed partial class MainForm
             body, StringAlignment.Center);
     }
     private static float PillWidth(Graphics g, string text) => Theme.Measure(g, text, Theme.Small) + 24;
+    private void Cross(Graphics g, string id, RectangleF rect, Action click)
+    {
+        var hot = Hit(id, rect, click);
+        var hover = _motion.To(K("hv:", id), hot ? 1 : 0, 0.12f);
+        Theme.FillRound(g, Theme.Alpha(Theme.White, (int)(20 * hover)), rect, 6);
+        using var pen = new Pen(Theme.Mix(Theme.Gray, Theme.RedText, hover), 1.5f)
+        {
+            StartCap = LineCap.Round, EndCap = LineCap.Round
+        };
+        var centre = new PointF(rect.X + rect.Width / 2, rect.Y + rect.Height / 2);
+        g.DrawLine(pen, centre.X - 4, centre.Y - 4, centre.X + 4, centre.Y + 4);
+        g.DrawLine(pen, centre.X + 4, centre.Y - 4, centre.X - 4, centre.Y + 4);
+    }
     private void Toggle(Graphics g, string id, PointF at, bool on, Action toggle)
     {
         var rect = new RectangleF(at.X, at.Y, 36, 20);
@@ -331,15 +357,19 @@ internal sealed partial class MainForm
         using var pen = new Pen(Theme.Alpha(Theme.White, 12), 1);
         g.DrawLine(pen, x, y, right, y);
     }
-    private void InputFrame(Graphics g, RectangleF frame, TextBox box)
+    private void InputFrame(Graphics g, RectangleF frame, InputBox box)
     {
         var focus = _motion.To(K("focus:", box.Name), box.Focused ? 1 : 0, 0.15f);
         Theme.Panel(g, frame, Theme.Well, Theme.Mix(Theme.WellBorder, Theme.WellFocus, focus), 6);
         if (!_inputsHeld) return;
-        var text = box.UseSystemPasswordChar ? new string('●', box.TextLength) : box.Text;
-        var color = text.Length == 0 ? Theme.Gray : box.ForeColor;
-        if (text.Length == 0) text = box.PlaceholderText;
-        Theme.Label(g, text, Theme.Body, color, new RectangleF(frame.X + 10, frame.Y, frame.Width - 20, frame.Height));
+        var bounds = InputBounds(box, frame);
+        if (box.Bounds != bounds) box.Bounds = bounds;
+        if (box.Snapshot() is not { } shot) return;
+        var mode = g.InterpolationMode;
+        if (_shift == 0) g.InterpolationMode = InterpolationMode.NearestNeighbor;
+        g.DrawImage(shot, new RectangleF(bounds.X / _scale, bounds.Y / _scale, bounds.Width / _scale,
+            bounds.Height / _scale));
+        g.InterpolationMode = mode;
     }
     private void Spinner(Graphics g, PointF centre, float radius, Color color)
     {

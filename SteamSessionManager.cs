@@ -1,6 +1,7 @@
 using System;
 using System.Threading;
 using System.Threading.Tasks;
+using MusicRpc.Ui;
 using MusicRpc.Utils;
 using SteamKit2;
 using SteamKit2.Authentication;
@@ -28,6 +29,9 @@ internal sealed class SteamSessionManager : IDisposable
     private static readonly TimeSpan LogOnAnswerTimeout = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan ConnectAnswerTimeout = TimeSpan.FromSeconds(60);
     private static readonly TimeSpan IdleConnectionGrace = TimeSpan.FromSeconds(60);
+    private static readonly TimeSpan ConnectSpacing = TimeSpan.FromSeconds(2);
+    private static long _connectSlotTicks;
+    private readonly SteamAccount _account;
     private readonly SteamClient _steamClient = new();
     private readonly CallbackManager _callbackManager;
     private readonly SteamUser _steamUser;
@@ -52,8 +56,9 @@ internal sealed class SteamSessionManager : IDisposable
     private long _dropIdleConnectionTicks;
     private int _reconnectFailures;
     private int _generation;
-    public SteamSessionManager()
+    public SteamSessionManager(SteamAccount account)
     {
+        _account = account;
         _callbackManager = new CallbackManager(_steamClient);
         _steamUser = _steamClient.GetHandler<SteamUser>()!;
         _steamFriends = _steamClient.GetHandler<SteamFriends>()!;
@@ -62,9 +67,12 @@ internal sealed class SteamSessionManager : IDisposable
         _callbackManager.Subscribe<SteamUser.LoggedOnCallback>(OnLoggedOn);
         _callbackManager.Subscribe<SteamUser.LoggedOffCallback>(OnLoggedOff);
         _callbackManager.Subscribe<SteamUser.PlayingSessionStateCallback>(OnPlayingSessionState);
+        _callbackManager.Subscribe<SteamUser.AccountInfoCallback>(OnAccountInfo);
     }
+    public SteamAccount Account => _account;
     public SteamSessionState State => _state;
     public bool IsLoggedOn => _loggedOn;
+    public bool PlayingBlocked => _playingBlocked;
     public string? LastError => _lastError;
     public int SessionGeneration => Volatile.Read(ref _generation);
     public bool HasLogin
@@ -83,19 +91,19 @@ internal sealed class SteamSessionManager : IDisposable
         {
             lock (_gate)
             {
-                return _username ?? Configurations.Instance.Settings.SteamUsername;
+                return _username ?? _account.Username;
             }
         }
     }
-    public bool HasSavedOrActiveLogin =>
-        HasLogin || !string.IsNullOrEmpty(Configurations.Instance.Settings.SteamRefreshToken);
+    public string Label => _account.Nickname.Length > 0 ? _account.Nickname : UiSnapshot.Mask(AccountName);
+    private string Tag => AccountName.Length > 0 ? $"Steam {Label}" : "Steam";
     public const string NotLoggedInText = "未登录";
     public string DescribeState() => _state switch
     {
-        SteamSessionState.Disabled => "同步已关闭",
+        SteamSessionState.Disabled => "已关闭",
         SteamSessionState.NotLoggedIn => _lastError ?? NotLoggedInText,
         SteamSessionState.Connecting => "连接中…",
-        SteamSessionState.LoggedOn => "已连接",
+        SteamSessionState.LoggedOn => _playingBlocked ? "游戏中，暂不显示" : "已连接",
         SteamSessionState.Reconnecting => _lastError ?? "连接断开，重试中…",
         SteamSessionState.Replaced => "被另一个 yySync 顶替",
         _ => string.Empty
@@ -106,19 +114,19 @@ internal sealed class SteamSessionManager : IDisposable
         _loginPromptRequested = false;
         return true;
     }
-    public void Start()
+    public void Start(bool enabled)
     {
         if (_isRunning) return;
         _isRunning = true;
-        _callbackTask = Task.Run(CallbackLoop);
-        SetEnabled(Configurations.Instance.Settings.EnableSteamSync);
+        _callbackTask = Task.Factory.StartNew(CallbackLoop, TaskCreationOptions.LongRunning);
+        SetEnabled(enabled);
     }
     public void SetEnabled(bool enabled)
     {
         if (!enabled)
         {
             if (_state == SteamSessionState.Disabled) return;
-            Logger.Event("Steam：同步已关闭");
+            Logger.Event($"{Tag}：同步已关闭");
             StopSession(SteamSessionState.Disabled);
             return;
         }
@@ -126,29 +134,26 @@ internal sealed class SteamSessionManager : IDisposable
         bool hasLogin;
         lock (_gate)
         {
-            if (_refreshToken is null)
+            if (_refreshToken is null && _account.Username.Length > 0 && _account.RefreshToken.Length > 0)
             {
-                var settings = Configurations.Instance.Settings;
-                if (!string.IsNullOrEmpty(settings.SteamUsername) && !string.IsNullOrEmpty(settings.SteamRefreshToken))
-                {
-                    _username = settings.SteamUsername;
-                    _refreshToken = settings.SteamRefreshToken;
-                }
+                _username = _account.Username;
+                _refreshToken = _account.RefreshToken;
             }
             hasLogin = _refreshToken is not null;
         }
         _lastError = null;
         if (!hasLogin)
         {
-            Logger.Event("Steam：没有保存的登录");
+            Logger.Event($"{Tag}：没有保存的登录");
             _state = SteamSessionState.NotLoggedIn;
             _loginPromptRequested = true;
             return;
         }
-        Logger.Event("Steam：使用保存的登录");
+        Logger.Event($"{Tag}：使用保存的登录");
         _state = SteamSessionState.Connecting;
         Volatile.Write(ref _nextConnectAttemptTicks, 0);
-        EnsureConnection();
+        _wantConnection = true;
+        if (TakeConnectSlot()) EnsureConnection();
         TryLogOn();
     }
     public void Reconnect()
@@ -158,18 +163,56 @@ internal sealed class SteamSessionManager : IDisposable
             _loginPromptRequested = true;
             return;
         }
-        Logger.Event("Steam：手动重连");
+        Logger.Event($"{Tag}：手动重连");
         _lastError = null;
         _state = SteamSessionState.Connecting;
         Volatile.Write(ref _nextConnectAttemptTicks, 0);
         EnsureConnection();
         TryLogOn();
     }
-    public async Task<bool> LoginAsync(string username, string password, bool remember, ISteamGuardPrompt prompt,
+    public Task<bool> LoginAsync(string username, string password, bool remember, ISteamGuardPrompt prompt,
         CancellationToken cancellationToken)
     {
-        _lastError = null;
         var authenticator = new PromptAuthenticator(prompt);
+        return AuthenticateAsync(
+            async () => await _steamClient.Authentication.BeginAuthSessionViaCredentialsAsync(
+                new AuthSessionDetails
+                {
+                    Username = username,
+                    Password = password,
+                    IsPersistentSession = remember,
+                    Authenticator = authenticator,
+                    GuardData = _account.GuardData,
+                    DeviceFriendlyName = "yySync"
+                }).ConfigureAwait(false),
+            username, remember, null, () => authenticator.Cancelled, cancellationToken);
+    }
+    public Task<bool> LoginQrAsync(bool remember, Action<string?> show, Func<string, bool> accept,
+        CancellationToken cancellationToken)
+    {
+        return AuthenticateAsync(
+            async () =>
+            {
+                var session = await _steamClient.Authentication.BeginAuthSessionViaQRAsync(
+                    new AuthSessionDetails
+                    {
+                        IsPersistentSession = remember,
+                        DeviceFriendlyName = "yySync"
+                    }).ConfigureAwait(false);
+                session.ChallengeURLChanged = () => show(session.ChallengeURL);
+                show(session.ChallengeURL);
+                return session;
+            },
+            "", remember, name =>
+            {
+                show(null);
+                return accept(name);
+            }, () => false, cancellationToken);
+    }
+    private async Task<bool> AuthenticateAsync(Func<Task<AuthSession>> begin, string username, bool remember,
+        Func<string, bool>? accept, Func<bool> cancelled, CancellationToken cancellationToken)
+    {
+        _lastError = null;
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token, cancellationToken);
         try
         {
@@ -180,32 +223,27 @@ internal sealed class SteamSessionManager : IDisposable
                 _lastError = "连不上 Steam，请检查网络";
                 return false;
             }
-            var settings = Configurations.Instance.Settings;
-            var authSession = await _steamClient.Authentication.BeginAuthSessionViaCredentialsAsync(
-                new AuthSessionDetails
-                {
-                    Username = username,
-                    Password = password,
-                    IsPersistentSession = remember,
-                    Authenticator = authenticator,
-                    GuardData = settings.SteamGuardData,
-                    DeviceFriendlyName = "yySync"
-                }).ConfigureAwait(false);
+            var authSession = await begin().ConfigureAwait(false);
             var pollResult = await authSession.PollingWaitForResultAsync(linked.Token).ConfigureAwait(false);
             var account = string.IsNullOrEmpty(pollResult.AccountName) ? username : pollResult.AccountName;
+            if (accept is not null && !accept(account))
+            {
+                _lastError = "这个账号已经在列表里";
+                return false;
+            }
             lock (_gate)
             {
                 _username = account;
                 _refreshToken = pollResult.RefreshToken;
             }
-            settings.SteamUsername = account;
-            settings.SteamRefreshToken = remember ? pollResult.RefreshToken : "";
+            _account.Username = account;
+            _account.RefreshToken = remember ? pollResult.RefreshToken : "";
             if (remember && !string.IsNullOrEmpty(pollResult.NewGuardData))
             {
-                settings.SteamGuardData = pollResult.NewGuardData;
+                _account.GuardData = pollResult.NewGuardData;
             }
             Configurations.Instance.Save();
-            Logger.Event("Steam：账号验证通过，正在登录");
+            Logger.Event($"{Tag}：账号验证通过，正在登录");
             _state = SteamSessionState.Connecting;
             EnsureConnection();
             TryLogOn();
@@ -216,13 +254,13 @@ internal sealed class SteamSessionManager : IDisposable
         }
         catch (OperationCanceledException)
         {
-            var byUser = authenticator.Cancelled || cancellationToken.IsCancellationRequested;
+            var byUser = cancelled() || cancellationToken.IsCancellationRequested;
             _lastError = byUser ? "已取消" : "连接断开，请重试";
             return false;
         }
         catch (AuthenticationException ex)
         {
-            Logger.Event($"Steam：账号验证被拒绝（{ex.Result}）");
+            Logger.Event($"{Tag}：账号验证被拒绝（{ex.Result}）");
             _lastError = ex.Result switch
             {
                 EResult.InvalidPassword => "账号或密码不对",
@@ -236,7 +274,7 @@ internal sealed class SteamSessionManager : IDisposable
         }
         catch (Exception ex)
         {
-            Logger.Event($"Steam：账号验证出错：{ex.GetType().Name}: {ex.Message}");
+            Logger.Event($"{Tag}：账号验证出错：{ex.GetType().Name}: {ex.Message}");
             _lastError = $"登录出错：{ex.Message}";
             return false;
         }
@@ -248,22 +286,6 @@ internal sealed class SteamSessionManager : IDisposable
                 Volatile.Write(ref _dropIdleConnectionTicks, (DateTime.UtcNow + IdleConnectionGrace).Ticks);
             }
         }
-    }
-    public void Logout()
-    {
-        Logger.Event("Steam：退出登录");
-        lock (_gate)
-        {
-            _username = null;
-            _refreshToken = null;
-        }
-        var settings = Configurations.Instance.Settings;
-        settings.SteamUsername = "";
-        settings.SteamRefreshToken = "";
-        settings.SteamGuardData = "";
-        Configurations.Instance.Save();
-        _lastError = null;
-        StopSession(settings.EnableSteamSync ? SteamSessionState.NotLoggedIn : SteamSessionState.Disabled);
     }
     public bool SetGameName(string gameName)
     {
@@ -338,8 +360,15 @@ internal sealed class SteamSessionManager : IDisposable
             _connecting = true;
             Volatile.Write(ref _connectStartedTicks, DateTime.UtcNow.Ticks);
         }
-        Logger.Event("Steam：正在连接");
+        Logger.Event($"{Tag}：正在连接");
         _steamClient.Connect();
+    }
+    private static bool TakeConnectSlot()
+    {
+        var now = DateTime.UtcNow.Ticks;
+        var slot = Volatile.Read(ref _connectSlotTicks);
+        if (now < slot) return false;
+        return Interlocked.CompareExchange(ref _connectSlotTicks, now + ConnectSpacing.Ticks, slot) == slot;
     }
     private void TryLogOn()
     {
@@ -353,7 +382,7 @@ internal sealed class SteamSessionManager : IDisposable
             username = _username;
             token = _refreshToken;
         }
-        Logger.Event("Steam：正在登录");
+        Logger.Event($"{Tag}：正在登录");
         _steamUser.LogOn(new SteamUser.LogOnDetails
         {
             Username = username,
@@ -371,7 +400,7 @@ internal sealed class SteamSessionManager : IDisposable
         var candidate = (DateTime.UtcNow + delay).Ticks;
         if (candidate <= Volatile.Read(ref _nextConnectAttemptTicks)) return;
         Volatile.Write(ref _nextConnectAttemptTicks, candidate);
-        Logger.Event($"Steam：{delay.TotalSeconds:F0} 秒后重试");
+        Logger.Event($"{Tag}：{delay.TotalSeconds:F0} 秒后重试");
     }
     private void Recycle(TimeSpan minimumDelay)
     {
@@ -389,10 +418,10 @@ internal sealed class SteamSessionManager : IDisposable
         {
             _refreshToken = null;
         }
-        Configurations.Instance.Settings.SteamRefreshToken = "";
+        _account.RefreshToken = "";
         Configurations.Instance.Save();
-        Logger.Event($"Steam：登录已失效（{result}）");
-        _lastError = "登录已失效，请重新登录";
+        Logger.Event($"{Tag}：登录已失效（{result}）");
+        _lastError = "登录已失效";
         _state = SteamSessionState.NotLoggedIn;
         _loginPromptRequested = true;
         _wantConnection = false;
@@ -403,18 +432,19 @@ internal sealed class SteamSessionManager : IDisposable
     private void OnConnected(SteamClient.ConnectedCallback callback)
     {
         _connecting = false;
-        Logger.Event("Steam：已连上服务器");
+        Logger.Event($"{Tag}：已连上服务器");
         TryLogOn();
     }
     private void OnDisconnected(SteamClient.DisconnectedCallback callback)
     {
         _connecting = false;
         _loggedOn = false;
+        _playingBlocked = false;
         lock (_gate)
         {
             _logOnInFlight = false;
         }
-        Logger.Event(callback.UserInitiated ? "Steam：连接已关闭" : "Steam：连接断开");
+        Logger.Event(callback.UserInitiated ? $"{Tag}：连接已关闭" : $"{Tag}：连接断开");
         if (!_isRunning || !_wantConnection) return;
         if (_state is SteamSessionState.LoggedOn or SteamSessionState.Connecting)
         {
@@ -437,11 +467,11 @@ internal sealed class SteamSessionManager : IDisposable
             Volatile.Write(ref _nextConnectAttemptTicks, 0);
             Interlocked.Increment(ref _generation);
             _steamFriends.SetPersonaState(EPersonaState.Online);
-            Logger.Event("Steam：已登录");
+            Logger.Event($"{Tag}：已登录");
             return;
         }
         _loggedOn = false;
-        Logger.Event($"Steam：登录被拒绝（{callback.Result} / {callback.ExtendedResult}）");
+        Logger.Event($"{Tag}：登录被拒绝（{callback.Result} / {callback.ExtendedResult}）");
         if (InvalidatesLogin(callback.Result))
         {
             LoginRejected(callback.Result);
@@ -457,7 +487,7 @@ internal sealed class SteamSessionManager : IDisposable
     private void OnLoggedOff(SteamUser.LoggedOffCallback callback)
     {
         _loggedOn = false;
-        Logger.Event($"Steam：已被登出（{callback.Result}）");
+        Logger.Event($"{Tag}：已被登出（{callback.Result}）");
         if (!_wantConnection) return;
         switch (callback.Result)
         {
@@ -487,8 +517,15 @@ internal sealed class SteamSessionManager : IDisposable
         var wasBlocked = _playingBlocked;
         _playingBlocked = callback.PlayingBlocked;
         if (wasBlocked == callback.PlayingBlocked) return;
-        Logger.Event($"Steam：账号在别处{(callback.PlayingBlocked ? "开始" : "结束")}游戏");
+        Logger.Event($"{Tag}：账号在别处{(callback.PlayingBlocked ? "开始" : "结束")}游戏");
         if (!callback.PlayingBlocked) Interlocked.Increment(ref _generation);
+    }
+    private void OnAccountInfo(SteamUser.AccountInfoCallback callback)
+    {
+        var name = callback.PersonaName;
+        if (string.IsNullOrEmpty(name) || name == _account.Nickname) return;
+        _account.Nickname = name;
+        if (_account.RefreshToken.Length > 0) Configurations.Instance.Save();
     }
     private void CallbackLoop()
     {
@@ -501,7 +538,7 @@ internal sealed class SteamSessionManager : IDisposable
             }
             catch (Exception ex)
             {
-                Logger.Event($"Steam：处理消息出错：{ex.GetType().Name}: {ex.Message}");
+                Logger.Event($"{Tag}：处理消息出错：{ex.GetType().Name}: {ex.Message}");
             }
         }
     }
@@ -525,7 +562,7 @@ internal sealed class SteamSessionManager : IDisposable
             }
             if (noAnswer)
             {
-                Logger.Event("Steam：登录超时");
+                Logger.Event($"{Tag}：登录超时");
                 Recycle(TimeSpan.Zero);
                 return;
             }
@@ -535,13 +572,13 @@ internal sealed class SteamSessionManager : IDisposable
         if (_connecting)
         {
             if (now.Ticks - Volatile.Read(ref _connectStartedTicks) < ConnectAnswerTimeout.Ticks) return;
-            Logger.Event("Steam：连接超时");
+            Logger.Event($"{Tag}：连接超时");
             _connecting = false;
             BackOff(TimeSpan.Zero);
             _steamClient.Disconnect();
             return;
         }
-        if (now.Ticks >= Volatile.Read(ref _nextConnectAttemptTicks)) EnsureConnection();
+        if (now.Ticks >= Volatile.Read(ref _nextConnectAttemptTicks) && TakeConnectSlot()) EnsureConnection();
     }
     private async Task<bool> WaitUntilAsync(Func<bool> condition, TimeSpan timeout)
     {

@@ -1,42 +1,54 @@
 using System;
 using System.Diagnostics;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Threading.Tasks;
 using MusicRpc.Models;
 namespace MusicRpc;
 internal class SteamStatusManager
 {
     private static readonly TimeSpan KeepAliveInterval = TimeSpan.FromSeconds(60);
-    private readonly SteamSessionManager _session;
-    private string _lastSetName = string.Empty;
-    private int _lastGeneration = -1;
-    private DateTime _lastSentAt = DateTime.MinValue;
+    private readonly SteamAccountManager _accounts;
+    private readonly ConditionalWeakTable<SteamSessionManager, Sent> _sent = new();
     private const int ProgressBarLength = 10;
-    public SteamStatusManager(SteamSessionManager session)
+    private sealed class Sent
     {
-        _session = session;
+        public string Name = string.Empty;
+        public int Generation = -1;
+        public DateTime At = DateTime.MinValue;
+    }
+    public SteamStatusManager(SteamAccountManager accounts)
+    {
+        _accounts = accounts;
     }
     public Task UpdateStatusAsync(PlayerInfo? info, string playerName)
     {
-        if (!_session.IsLoggedOn) return Task.CompletedTask;
-        var config = Configurations.Instance.Settings;
-        var newName = FormatStatusName(info, playerName, config);
+        string? newName = null;
         var now = DateTime.UtcNow;
-        var unchanged = newName == _lastSetName && _lastGeneration == _session.SessionGeneration;
-        if (unchanged && now - _lastSentAt < KeepAliveInterval) return Task.CompletedTask;
-        var generation = _session.SessionGeneration;
-        if (!_session.SetGameName(newName)) return Task.CompletedTask;
-        if (!unchanged) Debug.WriteLine($"[SteamStatus] 状态已更新: {newName}");
-        _lastSetName = newName;
-        _lastGeneration = generation;
-        _lastSentAt = now;
+        foreach (var session in _accounts.Sessions)
+        {
+            if (!session.IsLoggedOn) continue;
+            newName ??= FormatStatusName(info, playerName, Configurations.Instance.Settings);
+            var sent = _sent.GetOrCreateValue(session);
+            var generation = session.SessionGeneration;
+            var unchanged = newName == sent.Name && sent.Generation == generation;
+            if (unchanged && now - sent.At < KeepAliveInterval) continue;
+            if (!session.SetGameName(newName)) continue;
+            sent.Name = newName;
+            sent.Generation = generation;
+            sent.At = now;
+        }
         return Task.CompletedTask;
     }
     public void ClearStatus()
     {
-        if (!_session.SetGameName(string.Empty)) return;
-        _lastSetName = string.Empty;
-        _lastSentAt = DateTime.MinValue;
+        foreach (var session in _accounts.Sessions)
+        {
+            if (!session.SetGameName(string.Empty)) continue;
+            var sent = _sent.GetOrCreateValue(session);
+            sent.Name = string.Empty;
+            sent.At = DateTime.MinValue;
+        }
         Debug.WriteLine("[SteamStatus] 状态已清除");
     }
     public string GetStatusPreview(PlayerInfo? info, string playerName)

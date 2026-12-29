@@ -12,7 +12,8 @@ internal sealed class LoginFlow(Control ui, Action changed) : ISteamGuardPrompt
         Busy,
         Code,
         DeviceChoice,
-        WaitingPhone
+        WaitingPhone,
+        Qr
     }
     public Step Current { get; private set; }
     public string Message { get; private set; } = "";
@@ -20,10 +21,20 @@ internal sealed class LoginFlow(Control ui, Action changed) : ISteamGuardPrompt
     public bool CodeIsEmail { get; private set; }
     public string Email { get; private set; } = "";
     public bool CodeWasWrong { get; private set; }
+    public string QrUrl { get; private set; } = "";
     private TaskCompletionSource<string?>? _code;
     private TaskCompletionSource<bool?>? _choice;
     private CancellationTokenSource? _cancel;
-    public void Start(SteamSessionManager session, string user, string password, bool remember)
+    public void Start(SteamAccountManager accounts, SteamSessionManager? target, string user, string password,
+        bool remember, Action<bool> finished)
+    {
+        Run(accounts, finished, token => accounts.LoginAsync(target, user, password, remember, this, token));
+    }
+    public void StartQr(SteamAccountManager accounts, bool remember, Action<bool> finished)
+    {
+        Run(accounts, finished, token => accounts.LoginQrAsync(remember, ShowQr, token));
+    }
+    private void Run(SteamAccountManager accounts, Action<bool> finished, Func<CancellationToken, Task<bool>> login)
     {
         if (Current != Step.Idle) return;
         var cancel = new CancellationTokenSource();
@@ -36,7 +47,7 @@ internal sealed class LoginFlow(Control ui, Action changed) : ISteamGuardPrompt
             var ok = false;
             try
             {
-                ok = await session.LoginAsync(user, password, remember, this, cancel.Token).ConfigureAwait(false);
+                ok = await login(cancel.Token).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
@@ -48,12 +59,28 @@ internal sealed class LoginFlow(Control ui, Action changed) : ISteamGuardPrompt
                 _code = null;
                 _choice = null;
                 Current = Step.Idle;
-                Message = ok ? "" : session.LastError ?? "登录失败";
+                Message = ok ? "" : accounts.LastLoginError ?? "登录失败";
                 MessageIsError = !ok && !cancelled;
                 cancel.Dispose();
                 if (ReferenceEquals(_cancel, cancel)) _cancel = null;
+                finished(ok);
             });
         });
+    }
+    private void ShowQr(string? url)
+    {
+        Post(() =>
+        {
+            if (Current is not (Step.Busy or Step.Qr) || _cancel is not { IsCancellationRequested: false }) return;
+            QrUrl = url ?? "";
+            Current = url is null ? Step.Busy : Step.Qr;
+        });
+    }
+    public void ClearMessage()
+    {
+        if (Current != Step.Idle) return;
+        Message = "";
+        MessageIsError = false;
     }
     public void SubmitCode(string code)
     {

@@ -10,12 +10,12 @@ internal static class Program
 {
     private static RpcManager? _rpcManager;
     private static SteamStatusManager? _steamManager;
-    private static SteamSessionManager? _sessionManager;
+    private static SteamAccountManager? _accounts;
     private static MainForm? _mainForm;
     private static NotifyIcon? TrayIcon { get; set; }
     public static RpcManager? GetRpcManager() => _rpcManager;
     public static SteamStatusManager? GetSteamManager() => _steamManager;
-    public static SteamSessionManager? GetSessionManager() => _sessionManager;
+    public static SteamAccountManager? GetAccounts() => _accounts;
     [STAThread]
     private static void Main()
     {
@@ -38,15 +38,15 @@ internal static class Program
         Win32Api.AutoStart.MigrateLegacyRegistration();
         using var cts = new CancellationTokenSource();
         var token = cts.Token;
-        var session = new SteamSessionManager();
-        _sessionManager = session;
-        _steamManager = new SteamStatusManager(session);
+        var accounts = new SteamAccountManager();
+        _accounts = accounts;
+        _steamManager = new SteamStatusManager(accounts);
         _rpcManager = new RpcManager(_steamManager);
         _mainForm = new MainForm(Configurations.Instance.Settings);
         _ = _mainForm.Handle;
         TrayIcon = CreateTrayIcon();
         TrayIcon.Visible = true;
-        session.Start();
+        accounts.Start();
         Task.Run(_rpcManager.Start, token);
         Task.Run(() => GlobalMemoryMonitor(token), token);
         Task.Run(async () =>
@@ -61,7 +61,7 @@ internal static class Program
         using var loginPromptTimer = new System.Windows.Forms.Timer { Interval = 500 };
         loginPromptTimer.Tick += (_, _) =>
         {
-            if (session.ConsumeLoginPrompt()) ShowLoginForm();
+            if (accounts.ConsumeLoginPrompt()) ShowLoginForm();
         };
         loginPromptTimer.Start();
         MemoryProfiler.ForceGcAndLog();
@@ -75,7 +75,7 @@ internal static class Program
         TrayIcon.Visible = false;
         TrayIcon.Dispose();
         _steamManager.ClearStatus();
-        session.Dispose();
+        accounts.Dispose();
         Logger.Event("yySync 退出");
     }
     public static void ShowLoginForm() => _mainForm?.ShowPage(MainForm.PageId.Account);

@@ -22,12 +22,13 @@ internal sealed partial class MainForm : Form
     private enum AccountView
     {
         Disabled,
-        LoggedIn,
+        List,
         Login,
         Busy,
         Code,
         DeviceChoice,
-        WaitingPhone
+        WaitingPhone,
+        Qr
     }
     private readonly record struct Zone(string Id, RectangleF Rect, Action Click);
     private static readonly (string Nav, string Title)[] PageList =
@@ -48,10 +49,14 @@ internal sealed partial class MainForm : Form
     private const float PadR = 18;
     private const float PadB = 18;
     private const float RowH = 42;
+    private const float ListRowH = 40;
+    private const float ListHead = 44;
+    private const int ListRows = 5;
     private const float CoverSide = 124;
     private const float ToastLife = 3.4f;
     private const float PageSeconds = 0.3f;
     private const float StaggerSeconds = 0.05f;
+    private const float ViewSeconds = 0.28f;
     private static RectangleF Content => new(138, 62, Theme.Width - 138 - PadR, Theme.Height - 62 - PadB);
     private static RectangleF PageRegion => new(Content.X - 4, 52, Content.Width + 8, Theme.Height - 54);
     private static RectangleF StatusChip => new(10, Theme.Height - PadB - 40, 116, 40);
@@ -76,10 +81,10 @@ internal sealed partial class MainForm : Form
     private readonly List<(RectangleF Rect, bool Fast)> _ambientNow = [];
     private readonly Dictionary<(string, string), string> _keys = new();
     private readonly LoginFlow _login;
-    private readonly TextBox _prefixBox;
-    private readonly TextBox _userBox;
-    private readonly TextBox _passBox;
-    private readonly TextBox _codeBox;
+    private readonly InputBox _prefixBox;
+    private readonly InputBox _userBox;
+    private readonly InputBox _passBox;
+    private readonly InputBox _codeBox;
     private FramePacer? _pacer;
     private Font? _inputFont;
     private float _scale;
@@ -94,7 +99,13 @@ internal sealed partial class MainForm : Form
     private double _memoryAt = -100;
     private string _toast = "";
     private double _toastAt = -100;
-    private double _logoutArmedUntil = -100;
+    private bool _adding;
+    private SteamSessionManager? _loginTarget;
+    private string? _removeArmed;
+    private double _removeArmedUntil = -100;
+    private int _accountScroll;
+    private string _qrUrl = "";
+    private bool[][] _qrCells = [];
     private int _logScroll;
     private int _logVersion = -1;
     private string[] _logLines = [];
@@ -147,7 +158,6 @@ internal sealed partial class MainForm : Form
         _prefixBox.TabStop = false;
         _prefixBox.Text = settings.CustomPrefix;
         _userBox = MakeInput("user", "Steam 账号");
-        _userBox.Text = settings.SteamUsername;
         _passBox = MakeInput("pass", "密码（不保存）");
         _passBox.UseSystemPasswordChar = true;
         _codeBox = MakeInput("code", "验证码");
@@ -189,18 +199,18 @@ internal sealed partial class MainForm : Form
         if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
         Activate();
     }
-    private TextBox MakeInput(string name, string placeholder)
+    private InputBox MakeInput(string name, string placeholder)
     {
-        var box = new TextBox
+        var box = new InputBox
         {
             Name = name,
+            AutoSize = false,
             BorderStyle = BorderStyle.None,
             BackColor = Theme.Well,
             ForeColor = Theme.Text,
-            PlaceholderText = placeholder,
+            Hint = placeholder,
             Visible = false
         };
-        box.HandleCreated += (_, _) => Native.ZeroMargins(box.Handle);
         box.Enter += (_, _) => Invalidate();
         box.Leave += (_, _) => Invalidate();
         return box;
@@ -349,16 +359,17 @@ internal sealed partial class MainForm : Form
     private Rectangle ToPixels(RectangleF r) => Rectangle.FromLTRB(
         (int)Math.Floor(r.Left * _scale) - 1, (int)Math.Floor(r.Top * _scale) - 1,
         (int)Math.Ceiling(r.Right * _scale) + 1, (int)Math.Ceiling(r.Bottom * _scale) + 1);
-    private void HoldInputs()
+    private void HoldInputs(float seconds = PageSeconds + StaggerSeconds * 2)
     {
         if (!_motion.Enabled || !Visible) return;
         _inputsHeld = true;
-        _holdUntil = _motion.Now + PageSeconds + StaggerSeconds * 2;
+        _holdUntil = Math.Max(_holdUntil, _motion.Now + seconds);
     }
     private void ReleaseInputs(bool now)
     {
         if (!_inputsHeld || (!now && _motion.Now < _holdUntil)) return;
         _inputsHeld = false;
+        _holdUntil = 0;
         SyncInputs();
         if (_focusAfterHold is { Visible: true } box) box.Focus();
         _focusAfterHold = null;
@@ -479,12 +490,13 @@ internal sealed partial class MainForm : Form
             LoginFlow.Step.Code => AccountView.Code,
             LoginFlow.Step.DeviceChoice => AccountView.DeviceChoice,
             LoginFlow.Step.WaitingPhone => AccountView.WaitingPhone,
-            _ => _snap.HasLogin ? AccountView.LoggedIn : AccountView.Login
+            LoginFlow.Step.Qr => AccountView.Qr,
+            _ => _adding || _snap.Accounts.Length == 0 ? AccountView.Login : AccountView.List
         };
     }
     private void OnLoginChanged()
     {
-        if (Program.GetSessionManager() is not null) Adopt(UiSnapshot.Capture(_settings));
+        if (Program.GetAccounts() is not null) Adopt(UiSnapshot.Capture(_settings));
         SyncInputs();
         if (_page == PageId.Account && _login.Current == LoginFlow.Step.Code)
         {
@@ -495,7 +507,7 @@ internal sealed partial class MainForm : Form
     }
     private void StartLogin()
     {
-        if (Program.GetSessionManager() is not { } session) return;
+        if (Program.GetAccounts() is not { } accounts) return;
         var user = _userBox.Text.Trim();
         var password = _passBox.Text;
         if (user.Length == 0 || password.Length == 0)
@@ -503,13 +515,66 @@ internal sealed partial class MainForm : Form
             Toast("请输入账号和密码");
             return;
         }
-        _login.Start(session, user, password, _remember);
+        _login.Start(accounts, _loginTarget, user, password, _remember, ok =>
+        {
+            if (ok) EndLogin();
+        });
+    }
+    private void StartQrLogin()
+    {
+        if (Program.GetAccounts() is not { } accounts) return;
+        _login.StartQr(accounts, _remember, ok =>
+        {
+            if (ok) EndLogin();
+        });
+    }
+    private void BeginLogin(SteamSessionManager? target)
+    {
+        _adding = true;
+        _loginTarget = target;
+        _login.ClearMessage();
+        _userBox.Text = target?.AccountName ?? "";
+        _passBox.Clear();
+        SyncInputs();
+        var box = target is null ? _userBox : _passBox;
+        if (_inputsHeld) _focusAfterHold = box;
+        else box.Focus();
+        Invalidate();
+    }
+    private void EndLogin()
+    {
+        _adding = false;
+        _loginTarget = null;
+        _userBox.Clear();
+        SyncInputs();
+        Invalidate();
     }
     private void ToggleSync()
     {
         _settings.EnableSteamSync = !_settings.EnableSteamSync;
+        _adding = false;
+        _loginTarget = null;
         SaveSettings();
-        Program.GetSessionManager()?.SetEnabled(_settings.EnableSteamSync);
+        Program.GetAccounts()?.SetEnabled(_settings.EnableSteamSync);
+        RefreshState();
+    }
+    private void ToggleAccount(SteamSessionManager session)
+    {
+        Program.GetAccounts()?.SetAccountEnabled(session, !session.Account.Enabled);
+        Program.GetRpcManager()?.RequestStateRefresh();
+        RefreshState();
+    }
+    private void RemoveAccount(AccountRow row)
+    {
+        if (_removeArmed != row.Key || _motion.Now > _removeArmedUntil)
+        {
+            _removeArmed = row.Key;
+            _removeArmedUntil = _motion.Now + 4;
+            Invalidate();
+            return;
+        }
+        _removeArmed = null;
+        Program.GetAccounts()?.Remove(row.Session);
         RefreshState();
     }
     private void ToggleAutoStart()
@@ -529,22 +594,9 @@ internal sealed partial class MainForm : Form
         ReleaseInputs(true);
         Invalidate();
     }
-    private void Logout()
-    {
-        if (_motion.Now > _logoutArmedUntil)
-        {
-            _logoutArmedUntil = _motion.Now + 4;
-            Invalidate();
-            return;
-        }
-        _logoutArmedUntil = -100;
-        Program.GetSessionManager()?.Logout();
-        Program.GetRpcManager()?.RequestStateRefresh();
-        RefreshState();
-    }
     private void Reconnect()
     {
-        Program.GetSessionManager()?.Reconnect();
+        Program.GetAccounts()?.Reconnect();
         RefreshState();
     }
     private void ReadMemory()
@@ -656,7 +708,7 @@ internal sealed partial class MainForm : Form
             if (_page == PageId.Account)
             {
                 _viewAt = _motion.Now;
-                HoldInputs();
+                HoldInputs(ViewSeconds);
             }
         }
         var onLogin = _page == PageId.Account && view == AccountView.Login;
@@ -666,23 +718,26 @@ internal sealed partial class MainForm : Form
         Place(_codeBox, CodeFrame, _page == PageId.Account && view == AccountView.Code);
         _prefixBox.ReadOnly = !_settings.EnableCustomPrefix;
         _prefixBox.ForeColor = _settings.EnableCustomPrefix ? Theme.Text : Theme.Gray;
-        if (view == AccountView.LoggedIn && _passBox.TextLength > 0) _passBox.Clear();
+        if (view == AccountView.List && _passBox.TextLength > 0) _passBox.Clear();
         if (view != AccountView.Code && _codeBox.TextLength > 0) _codeBox.Clear();
     }
-    private void Place(TextBox box, RectangleF frame, bool wanted)
+    private Rectangle InputBounds(InputBox box, RectangleF frame)
     {
-        var visible = wanted && !_inputsHeld;
-        if (visible)
+        var line = box.PreferredHeight;
+        return new Rectangle(
+            (int)Math.Round((frame.X + 10) * _scale),
+            (int)Math.Round(frame.Y * _scale + (frame.Height * _scale - line) / 2),
+            (int)Math.Round((frame.Width - 20) * _scale),
+            line + (int)Math.Ceiling(4 * _scale));
+    }
+    private void Place(InputBox box, RectangleF frame, bool wanted)
+    {
+        if (wanted)
         {
-            var height = box.PreferredHeight;
-            var bounds = new Rectangle(
-                (int)Math.Round((frame.X + 10) * _scale),
-                (int)Math.Round(frame.Y * _scale + (frame.Height * _scale - height) / 2),
-                (int)Math.Round((frame.Width - 20) * _scale),
-                height);
+            var bounds = InputBounds(box, frame);
             if (box.Bounds != bounds) box.Bounds = bounds;
         }
-        box.Visible = visible;
+        box.Visible = wanted && !_inputsHeld;
     }
     private PointF ToLogical(Point point) => new(point.X / _scale, point.Y / _scale);
     private Zone? ZoneAt(PointF point)
@@ -739,8 +794,9 @@ internal sealed partial class MainForm : Form
     protected override void OnMouseWheel(MouseEventArgs e)
     {
         base.OnMouseWheel(e);
-        if (_page != PageId.Log) return;
-        _logScroll = Math.Max(0, _logScroll + Math.Sign(e.Delta) * 3);
+        if (_page == PageId.Log) _logScroll = Math.Max(0, _logScroll + Math.Sign(e.Delta) * 3);
+        else if (_page == PageId.Account) _accountScroll = Math.Max(0, _accountScroll - Math.Sign(e.Delta));
+        else return;
         Invalidate();
     }
     protected override void OnKeyDown(KeyEventArgs e)
